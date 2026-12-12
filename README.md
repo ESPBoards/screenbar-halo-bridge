@@ -162,7 +162,8 @@ Each light (`platform: halo_bridge` under `light:`) takes `zone: front` or
 - **After both boards restart** (a power cut, say), Home Assistant shows the
   lights off even if the lamp is still lit: the bridge keeps nothing about the
   lamp across a restart. The next command or a turn of the remote fixes it.
-- One lamp per bridge.
+- One lamp per bridge. Lamps paired to the same remote count as one: the
+  bridge switches them all together.
 - Some cheap C3 boards can't join Wi-Fi at full power; the example config
   lowers it to 8.5 dB.
 
