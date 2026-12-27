@@ -76,6 +76,13 @@ static bool plan(const halo_link_t *l, halo_payload_t *p)
     if (!t->power) {
         return !lights;   /* brightness and temperature don't matter while off */
     }
+    /* The power bit acts at once, with the lights the lamp remembers. To light
+     * others, set them while it's still off, or the old ones flash first.
+     */
+    if (k->lights_known && !k->lamp.power && (k->lamp.front != t->front || k->lamp.back != t->back)) {
+        p->power = false;
+        return true;
+    }
     if (!lights || !k->brightness_known || k->lamp.brightness != t->brightness) {
         return true;
     }
