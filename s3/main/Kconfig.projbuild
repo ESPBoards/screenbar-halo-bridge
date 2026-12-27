@@ -34,4 +34,14 @@ menu "Halo bridge"
         help
             Same pins to avoid as for TX, and not the TX pin itself.
 
+    config HALO_SNIFF
+        bool "Sniffer: listen from boot and print every frame"
+        depends on HALO_BRIDGE_UART
+        default n
+        help
+            Diagnostics. The radio listens from boot, without waiting for the
+            C3's config, and prints on the USB console one line per frame the
+            listener decodes: any address, the remote's repeats and wake-ups,
+            and the lamp's ACKs. Frames the S3 sends are printed too, as TX.
+
 endmenu

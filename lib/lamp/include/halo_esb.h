@@ -37,8 +37,10 @@ size_t halo_esb_encode(const halo_esb_frame_t *frame, uint8_t bits[HALO_ESB_MAX_
 /* bits starts at the address: the receiver has already locked onto the preamble. */
 bool halo_esb_decode(const uint8_t *bits, size_t count, halo_esb_frame_t *frame);
 
-/* The strict ACK rule: our address, our PID, empty, NO_ACK set. Anything else
- * means we don't know whether the lamp got the command.
+/* The ACK rule: our address, our PID, NO_ACK set. Empty, or carrying the two
+ * bytes the lamp hands the remote (FA/FB/FC + a value, docs/protocol.md):
+ * once the remote has asked, the lamp puts them on its next ACKs, ours too.
+ * Anything else means we don't know whether the lamp got the command.
  */
 bool halo_esb_is_ack(const halo_esb_frame_t *frame, uint32_t address, uint8_t pid);
 

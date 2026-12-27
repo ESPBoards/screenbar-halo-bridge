@@ -43,5 +43,11 @@ void listener_audit(bool on);
 void listener_stats(listener_stats_t *out);
 void listener_reset_peaks(void);   /* takes effect within a lap */
 
+/* Diagnostics: esp_timer time of a stream position the ring passed recently,
+ * to within a lap (~1 ms). Differences between two positions in one ring run
+ * are exact: 0.5 us per block.
+ */
+int64_t listener_block_us(uint32_t block);
+
 /* Diagnostics: lap seams, gain re-forces and ring restarts between two stream positions. */
 void listener_events(uint32_t from, uint32_t to, unsigned *seams, unsigned *regains, unsigned *restarts);

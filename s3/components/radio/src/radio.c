@@ -16,6 +16,12 @@
 #include "halo_gfsk.h"
 #include "listener.h"
 #include "phy_s3.h"
+#ifdef CONFIG_HALO_SNIFF
+#include "sniff.h"
+#define SNIFF true   /* listen from boot, whatever the C3 says */
+#else
+#define SNIFF false
+#endif
 
 #define NFM          (PHY_S3_CAPTURE_SAMPLES / HALO_FM_DECIMATION)
 #define INBOX        16
@@ -32,6 +38,14 @@
 /* The second try's random gap, short so a missed ACK costs little; later gaps widen from it. */
 #define RETRY_MIN_MS 5u
 #define RETRY_MAX_MS 15u
+/* Sent like the remote (halo_link_config_t, docs/protocol.md): every state
+ * 3 times with a new PID 100 ms apart, after two wake-ups when idle.
+ */
+#define COPIES       3u
+#define WAKE_FRAMES  2u
+#define COPY_GAP_MS  100u
+#define WAKE_LEAD_MS 4u
+#define WAKE_IDLE_MS 3000u
 
 #define TASK_STACK    6144
 #define TASK_CORE     1
@@ -58,7 +72,7 @@ static QueueHandle_t inbox;
 static radio_state_fn state_fn;
 static radio_heard_fn heard_fn;
 static halo_link_t lamp_link;
-static bool listen_on;   /* radio task only */
+static bool listen_on = SNIFF;   /* radio task only */
 /* ms since boot, 0 when not pairing. 32 bits so the worker's read needs no lock. */
 static _Atomic uint32_t pair_until;
 static _Atomic uint32_t address;
@@ -140,7 +154,12 @@ static void configure(const radio_config_t *c)
                               .retry_gain = c->retry_gain <= PHY_S3_GAIN_MAX ? c->retry_gain : DEFAULT_RETRY_GAIN,
                               .max_attempts = c->max_attempts ? c->max_attempts : DEFAULT_MAX_ATTEMPTS,
                               .retry_min_ms = RETRY_MIN_MS,
-                              .retry_max_ms = RETRY_MAX_MS};
+                              .retry_max_ms = RETRY_MAX_MS,
+                              .copies = COPIES,
+                              .wake_frames = WAKE_FRAMES,
+                              .copy_gap_ms = COPY_GAP_MS,
+                              .wake_lead_ms = WAKE_LEAD_MS,
+                              .wake_idle_ms = WAKE_IDLE_MS};
     if (c->address != lamp_link.cfg.address) {
         halo_link_init(&lamp_link, &cfg, esp_random());
         has_tx = false;
@@ -149,7 +168,7 @@ static void configure(const radio_config_t *c)
         lamp_link.cfg = cfg;
     }
     atomic_store(&address, c->address);
-    listen_on = c->listen;
+    listen_on = c->listen || SNIFF;
 }
 
 static void handle(const cmd_t *c)
@@ -258,11 +277,19 @@ static void transmit(void)
         size_t n = halo_fm_demod(phy_s3_capture(), PHY_S3_CAPTURE_SAMPLES, ack_hz, NFM);
         size_t k = halo_detect(ack_hz, n, found, COUNTOF(found));
         acked = halo_detect_find_ack(found, k, lamp_link.cfg.address, tx.frame.pid) != NULL;
+#ifdef CONFIG_HALO_SNIFF
+        sniff_capture(found, k, true);
+    } else {
+        sniff_capture(NULL, 0, false);
+#endif
     }
     atomic_fetch_add_explicit(&counts.sent, 1, memory_order_relaxed);
     if (acked) {
         atomic_fetch_add_explicit(&counts.acked, 1, memory_order_relaxed);
     }
+#ifdef CONFIG_HALO_SNIFF
+    sniff_tx(&tx, acked);
+#endif
     has_tx = false;
     report_link(halo_link_result(&lamp_link, acked));
     if (!lamp_link.retrying) {
@@ -282,7 +309,7 @@ static void radio_task(void *arg)
         while (xQueueReceive(inbox, &c, 0) == pdTRUE) {
             handle(&c);
         }
-        if (!has_tx && lamp_link.cfg.address && halo_link_next(&lamp_link, &tx)) {
+        if (!has_tx && lamp_link.cfg.address && halo_link_next(&lamp_link, now_ms(), &tx)) {
             has_tx = true;
             tx_due = esp_timer_get_time() + (int64_t)tx.delay_ms * 1000;
         }
@@ -310,6 +337,9 @@ static void radio_task(void *arg)
 static void heard(const halo_heard_t *h, void *ctx)
 {
     (void)ctx;
+#ifdef CONFIG_HALO_SNIFF
+    sniff_rx(h);
+#endif
     const halo_esb_frame_t *f = &h->d.frame;
     if (!halo_esb_is_command(f)) {
         return;   /* the lamp's ACKs carry no state */
@@ -331,6 +361,9 @@ void radio_start(radio_state_fn on_state, radio_heard_fn on_heard)
     inbox = xQueueCreate(INBOX, sizeof(cmd_t));
     configASSERT(inbox);
     halo_link_init(&lamp_link, &(halo_link_config_t){0}, esp_random());
+#ifdef CONFIG_HALO_SNIFF
+    sniff_start();
+#endif
     listener_start(heard, NULL);
     BaseType_t ok = xTaskCreatePinnedToCore(radio_task, "radio", TASK_STACK, NULL, TASK_PRIORITY, NULL, TASK_CORE);
     configASSERT(ok == pdPASS);

@@ -11,6 +11,34 @@
 static const halo_link_config_t cfg = {
     .address = LAMP, .gain = 8, .retry_gain = 9, .max_attempts = 5, .retry_min_ms = 5, .retry_max_ms = 15};
 
+/* What the S3 runs: like the remote (docs/protocol.md). */
+static const halo_link_config_t remote_cfg = {.address = LAMP,
+                                              .gain = 8,
+                                              .retry_gain = 9,
+                                              .max_attempts = 5,
+                                              .retry_min_ms = 5,
+                                              .retry_max_ms = 15,
+                                              .copies = 3,
+                                              .wake_frames = 2,
+                                              .copy_gap_ms = 100,
+                                              .wake_lead_ms = 4,
+                                              .wake_idle_ms = 3000};
+
+/* One clock for every test: a frame goes on the air after its delay and takes TX_MS. */
+#define TX_MS 2u
+static uint32_t now_ms = 0xfffff000u;   /* wraps early on */
+static uint32_t sent_at;                /* when the frame next_tx() handed out went on the air */
+
+static bool next_tx(halo_link_t *l, halo_link_tx_t *tx)
+{
+    if (!halo_link_next(l, now_ms, tx)) {
+        return false;
+    }
+    sent_at = now_ms + tx->delay_ms;
+    now_ms = sent_at + TX_MS;
+    return true;
+}
+
 /* A lamp that hears, misses and ACKs like an ESB receiver: a repeat of the
  * last PID and payload is dropped but still ACKed.
  */
@@ -20,6 +48,12 @@ typedef struct {
     uint8_t last_pid, last_payload[2];
     unsigned applied;
     double miss, ack_loss;
+    /* Like the real lamp on the bench: a state shows only when another frame
+     * gets through after it, bar its power bit, which acts at once.
+     */
+    bool deferred;
+    bool have_pending;
+    uint8_t pending[2];
 } sim_t;
 
 static double urand(void)
@@ -30,6 +64,9 @@ static double urand(void)
 static void sim_apply(sim_t *s, const uint8_t payload[2])
 {
     halo_payload_t p = halo_payload_decode(payload);
+    if (p.kind != HALO_PAYLOAD_BRIGHTNESS && p.kind != HALO_PAYLOAD_TEMPERATURE) {
+        return;   /* wake-ups carry no state */
+    }
     s->lamp.power = p.power;
     s->lamp.front = p.front;
     s->lamp.back = p.back;
@@ -41,6 +78,34 @@ static void sim_apply(sim_t *s, const uint8_t payload[2])
     }
 }
 
+/* What the lamp does with a frame its ESB layer passed on. */
+static void sim_take(sim_t *s, const uint8_t payload[2])
+{
+    if (!s->deferred) {
+        sim_apply(s, payload);
+        return;
+    }
+    if (s->have_pending) {
+        s->have_pending = false;
+        sim_apply(s, s->pending);
+    }
+    halo_payload_t p = halo_payload_decode(payload);
+    if (p.kind == HALO_PAYLOAD_BRIGHTNESS || p.kind == HALO_PAYLOAD_TEMPERATURE) {
+        s->lamp.power = p.power;
+        s->pending[0] = payload[0];
+        s->pending[1] = payload[1];
+        s->have_pending = true;
+    }
+}
+
+/* Someone uses the remote: it sends every state 3 times, so the lamp shows it. */
+static void sim_remote(sim_t *s, const uint8_t payload[2])
+{
+    s->have_pending = false;
+    sim_apply(s, payload);
+    s->have_last = false;
+}
+
 static bool sim_receive(sim_t *s, const halo_esb_frame_t *f)
 {
     if (urand() < s->miss) {
@@ -49,7 +114,7 @@ static bool sim_receive(sim_t *s, const halo_esb_frame_t *f)
     bool repeat = s->have_last && f->pid == s->last_pid && f->payload[0] == s->last_payload[0] &&
                   f->payload[1] == s->last_payload[1];
     if (!repeat) {
-        sim_apply(s, f->payload);
+        sim_take(s, f->payload);
         s->applied++;
     }
     s->have_last = true;
@@ -75,7 +140,7 @@ static halo_link_event_t run(halo_link_t *l, sim_t *s, unsigned *frames)
 {
     halo_link_event_t last = HALO_LINK_NONE;
     halo_link_tx_t tx;
-    while (halo_link_next(l, &tx)) {
+    while (next_tx(l, &tx)) {
         (*frames)++;
         halo_link_event_t e = halo_link_result(l, sim_receive(s, &tx.frame));
         if (e != HALO_LINK_NONE) {
@@ -135,7 +200,7 @@ static void test_pid_rules(void)
     uint8_t first_pid = 0;
     unsigned total_ms = 0;
     halo_link_event_t e = HALO_LINK_NONE;
-    for (unsigned a = 1; halo_link_next(&l, &tx); a++) {
+    for (unsigned a = 1; next_tx(&l, &tx); a++) {
         if (a == 1) {
             first_pid = tx.frame.pid;
             CHECK(tx.delay_ms == 0 && tx.gain == cfg.gain, "first try should go now at the base gain");
@@ -166,7 +231,7 @@ static void test_pid_rules(void)
     s.ack_loss = 0;
     t.brightness = 0x90;
     halo_link_set_target(&l, &t);
-    CHECK(halo_link_next(&l, &tx) && tx.frame.pid != first_pid, "new frame reused PID %u", first_pid);
+    CHECK(next_tx(&l, &tx) && tx.frame.pid != first_pid, "new frame reused PID %u", first_pid);
     halo_link_result(&l, sim_receive(&s, &tx.frame));
 }
 
@@ -187,7 +252,7 @@ static void test_lost_ack_is_not_trusted(void)
     b.brightness = 0xf0;
     halo_link_set_target(&l, &b);
     halo_link_tx_t tx;
-    halo_link_next(&l, &tx);
+    next_tx(&l, &tx);
     s.ack_loss = 1.0;
     halo_link_result(&l, sim_receive(&s, &tx.frame));   /* lamp took 0xf0, we never heard */
     s.ack_loss = 0;
@@ -211,7 +276,7 @@ static void test_target_changes_mid_air(void)
     b.brightness = 0xf0;
     halo_link_set_target(&l, &b);
     halo_link_tx_t tx;
-    halo_link_next(&l, &tx);
+    next_tx(&l, &tx);
     halo_link_set_target(&l, &a);   /* user dragged the slider back before the frame finished */
     halo_link_result(&l, sim_receive(&s, &tx.frame));
     run(&l, &s, &frames);
@@ -226,7 +291,7 @@ static void test_unencodable_target(void)
     l.target = (halo_lamp_t){.power = true, .brightness = 0xa5};   /* no light to turn on */
     l.has_target = true;
     halo_link_tx_t tx;
-    CHECK(!halo_link_next(&l, &tx) && !l.has_target && !halo_link_pending(&l), "unencodable target sent");
+    CHECK(!next_tx(&l, &tx) && !l.has_target && !halo_link_pending(&l), "unencodable target sent");
 }
 
 static void test_heard(void)
@@ -269,7 +334,7 @@ static void test_heard(void)
     halo_link_set_target(&l, &t);
     CHECK(halo_link_heard(&l, &dial) == HALO_LINK_CANCELLED, "target not cancelled by the remote");
     halo_link_tx_t tx;
-    CHECK(!halo_link_next(&l, &tx), "still sending a cancelled target");
+    CHECK(!next_tx(&l, &tx), "still sending a cancelled target");
 }
 
 /* The remote used while a retry waits out its gap: the retry must not go out,
@@ -282,14 +347,14 @@ static void test_remote_during_retry_gap(void)
     halo_lamp_t t = {.power = true, .front = true, .back = true, .brightness = 0xa5, .temperature = 50};
     halo_link_set_target(&l, &t);
     halo_link_tx_t tx;
-    while (halo_link_next(&l, &tx)) {
+    while (next_tx(&l, &tx)) {
         halo_link_result(&l, true);   /* settle both values first */
     }
     t.brightness = 0xc0;
     halo_link_set_target(&l, &t);
-    CHECK(halo_link_next(&l, &tx), "nothing to send");
+    CHECK(next_tx(&l, &tx), "nothing to send");
     halo_link_result(&l, false);
-    CHECK(halo_link_next(&l, &tx) && tx.attempt == 2 && tx.delay_ms > 0, "no retry waiting");
+    CHECK(next_tx(&l, &tx) && tx.attempt == 2 && tx.delay_ms > 0, "no retry waiting");
     CHECK(halo_link_pending(&l), "the retry should be pending before the remote");
 
     halo_esb_frame_t dial = {.address = LAMP, .pid = 1, .length = 2, .payload = {0xc5, 0x60}};
@@ -297,18 +362,18 @@ static void test_remote_during_retry_gap(void)
     CHECK(!halo_link_pending(&l), "the retry is still pending after the remote");
     CHECK(halo_link_result(&l, true) == HALO_LINK_NONE && l.known.lamp.brightness == 0x60,
           "a withdrawn frame changed the known state");
-    CHECK(!halo_link_next(&l, &tx), "still sending after the remote took over");
+    CHECK(!next_tx(&l, &tx), "still sending after the remote took over");
 }
 
 /* Random everything. The rule: once DONE is reported, the lamp matches that
  * target from then on, until a new target or a remote press replaces it.
  * Checked after every step, not just when DONE arrives.
  */
-static void test_soak(void)
+static void test_soak(const halo_link_config_t *c, bool deferred, unsigned min_done, const char *name)
 {
     halo_link_t l;
-    halo_link_init(&l, &cfg, 7);
-    sim_t s = {.miss = 0.2, .ack_loss = 0.1};
+    halo_link_init(&l, c, 7);
+    sim_t s = {.miss = 0.2, .ack_loss = 0.1, .deferred = deferred};
     halo_lamp_t target = {0}, previous = {0};
     bool promised = false;
     unsigned done = 0, failed = 0, cancelled = 0, broken = 0, frames = 0;
@@ -330,19 +395,19 @@ static void test_soak(void)
             uint8_t value =
                 flags & 0x04 ? (uint8_t)(HALO_BRIGHTNESS_MIN + test_rand() % 179) : (uint8_t)(test_rand() % 101);
             halo_esb_frame_t f = {.address = LAMP, .length = 2, .payload = {flags, value}};
-            sim_apply(&s, f.payload);
-            s.have_last = false;
+            sim_remote(&s, f.payload);
             cancelled += halo_link_heard(&l, &f) == HALO_LINK_CANCELLED;
             promised = false;
+        } else if (r < 0.355) {
+            now_ms += 4000;   /* a quiet spell: the lamp needs waking again */
         } else {
             halo_link_tx_t tx;
-            if (halo_link_next(&l, &tx)) {
+            if (next_tx(&l, &tx)) {
                 if (tx.attempt > 1 && urand() < 0.1) {
                     /* the remote during the retry gap: the radio checks pending before sending */
                     uint8_t value = (uint8_t)(HALO_BRIGHTNESS_MIN + test_rand() % 179);
                     halo_esb_frame_t f = {.address = LAMP, .length = 2, .payload = {0xc5, value}};
-                    sim_apply(&s, f.payload);
-                    s.have_last = false;
+                    sim_remote(&s, f.payload);
                     cancelled += halo_link_heard(&l, &f) == HALO_LINK_CANCELLED;
                     promised = false;
                     if (!halo_link_pending(&l)) {
@@ -369,10 +434,197 @@ static void test_soak(void)
         }
         broken += promised && !matches(&s.lamp, &target);
     }
-    printf("  soak: %u frames, %u done, %u failed, %u cancelled by the remote, %u steps with a broken promise\n",
-           frames, done, failed, cancelled, broken);
-    CHECK(broken == 0, "%u steps where the lamp didn't match a target reported DONE", broken);
-    CHECK(done > 1000, "soak barely did anything (%u done)", done);
+    printf("  soak (%s): %u frames, %u done, %u failed, %u cancelled by the remote, %u steps with a broken promise\n",
+           name, frames, done, failed, cancelled, broken);
+    CHECK(broken == 0, "%s: %u steps where the lamp didn't match a target reported DONE", name, broken);
+    CHECK(done > min_done, "%s: soak barely did anything (%u done)", name, done);
+}
+
+/* Settle a lamp at t, then leave it alone for `quiet_ms`. */
+static void settle(halo_link_t *l, sim_t *s, const halo_lamp_t *t, uint32_t quiet_ms)
+{
+    unsigned frames = 0;
+    halo_link_set_target(l, t);
+    run(l, s, &frames);
+    CHECK(matches(&s->lamp, t), "setup: lamp doesn't match after %u frames", frames);
+    now_ms += quiet_ms;
+}
+
+/* The bench: one frame per state is ACKed, but the lamp keeps its old lights. */
+static void test_lone_frame_not_shown(void)
+{
+    halo_link_t l;
+    halo_link_init(&l, &cfg, 12);
+    sim_t s = {.deferred = true};
+    halo_lamp_t t = {.power = true, .front = true, .back = false, .brightness = 0xe3, .temperature = 21};
+    unsigned frames = 0;
+    halo_link_set_target(&l, &t);
+    run(&l, &s, &frames);
+    t.front = false;
+    t.back = true;
+    halo_link_set_target(&l, &t);
+    CHECK(run(&l, &s, &frames) == HALO_LINK_DONE, "one-frame link should believe it's done");
+    CHECK(!matches(&s.lamp, &t) && s.lamp.front && !s.lamp.back,
+          "the deferred lamp should still show the old lights after a lone frame");
+
+    halo_link_init(&l, &remote_cfg, 12);
+    s = (sim_t){.deferred = true};
+    t.front = true;
+    t.back = false;
+    settle(&l, &s, &t, 10000);
+    t.front = false;
+    t.back = true;
+    halo_link_set_target(&l, &t);
+    CHECK(run(&l, &s, &frames) == HALO_LINK_DONE && matches(&s.lamp, &t), "copies didn't get the lights across");
+}
+
+/* What the remote does after a rest, frame by frame (docs/protocol.md):
+ * FF 00, FF 00 100 ms later, the state 4 ms later, then twice more 100 ms apart,
+ * every frame with the next PID.
+ */
+static void test_remote_emission(void)
+{
+    halo_link_t l;
+    halo_link_init(&l, &remote_cfg, 9);
+    sim_t s = {.deferred = true};
+    halo_lamp_t t = {.power = true, .front = true, .back = false, .brightness = 0xe3, .temperature = 21};
+    unsigned frames = 0;
+    halo_link_set_target(&l, &t);
+    run(&l, &s, &frames);
+    CHECK(frames == 2 + 3 + 3 && matches(&s.lamp, &t), "unknown lamp: wake-ups + 2 states x 3, got %u frames", frames);
+    now_ms += 10000;
+
+    t.front = false;
+    t.back = true;
+    CHECK(halo_link_set_target(&l, &t) == HALO_LINK_NONE, "lights change not sent");
+    static const uint8_t want[5][2] = {{0xff, 0x00}, {0xff, 0x00}, {0x85, 0xe3}, {0x85, 0xe3}, {0x85, 0xe3}};
+    static const unsigned gap[5] = {0, 100, 4, 100, 100};
+    halo_link_tx_t tx;
+    uint32_t prev = 0;
+    uint8_t pid = 0;
+    for (unsigned k = 0; k < 5; k++) {
+        if (!next_tx(&l, &tx)) {
+            CHECK(false, "frame %u missing", k);
+            return;
+        }
+        CHECK(tx.frame.payload[0] == want[k][0] && tx.frame.payload[1] == want[k][1] && tx.attempt == 1,
+              "frame %u: %02X%02X try %u", k, tx.frame.payload[0], tx.frame.payload[1], tx.attempt);
+        if (k == 0) {
+            CHECK(tx.delay_ms == 0, "the first wake-up should go at once, not after %u ms", tx.delay_ms);
+        } else {
+            CHECK(sent_at - prev == gap[k], "frame %u went %u ms after the last, want %u", k, sent_at - prev, gap[k]);
+            CHECK(tx.frame.pid == ((pid + 1u) & 3u), "frame %u has PID %u after %u", k, tx.frame.pid, pid);
+        }
+        prev = sent_at;
+        pid = tx.frame.pid;
+        halo_link_event_t e = halo_link_result(&l, sim_receive(&s, &tx.frame));
+        CHECK(e == (k == 4 ? HALO_LINK_DONE : HALO_LINK_NONE), "frame %u: event %d", k, e);
+    }
+    CHECK(!next_tx(&l, &tx), "more than two wake-ups and three copies");
+    CHECK(matches(&s.lamp, &t), "lamp doesn't show the new lights");
+
+    /* Still awake 1 s later: the remote sends the copies straight away (docs/protocol.md). */
+    now_ms += 1000;
+    t.front = true;
+    halo_link_set_target(&l, &t);
+    frames = 0;
+    unsigned wakes = 0;
+    while (next_tx(&l, &tx)) {
+        frames++;
+        wakes += tx.frame.payload[0] == 0xff;
+        halo_link_result(&l, sim_receive(&s, &tx.frame));
+    }
+    CHECK(frames == 3 && wakes == 0, "awake: want 3 copies and no wake-up, got %u frames, %u wake-ups", frames, wakes);
+    CHECK(matches(&s.lamp, &t), "lamp doesn't show both lights");
+}
+
+/* A lost ACK: that copy is retried with its PID (dropped by the lamp as a
+ * repeat), and still three different PIDs go out.
+ */
+static void test_copies_survive_lost_acks(void)
+{
+    halo_link_t l;
+    halo_link_init(&l, &remote_cfg, 10);
+    sim_t s = {.deferred = true};
+    halo_lamp_t t = {.power = true, .front = true, .back = true, .brightness = 0xa0, .temperature = 40};
+    settle(&l, &s, &t, 100);
+    t.back = false;
+    halo_link_set_target(&l, &t);
+    halo_link_tx_t tx;
+    uint8_t pids[3];
+    unsigned copies = 0, retries = 0, applied = s.applied;
+    halo_link_event_t e = HALO_LINK_NONE;
+    while (next_tx(&l, &tx)) {
+        s.ack_loss = copies == 1 && tx.attempt == 1 ? 1.0 : 0.0;
+        if (tx.attempt == 1 && copies < 3) {
+            pids[copies++] = tx.frame.pid;
+        }
+        retries += tx.attempt > 1;
+        e = halo_link_result(&l, sim_receive(&s, &tx.frame));
+    }
+    CHECK(e == HALO_LINK_DONE && copies == 3 && retries == 1, "want 3 copies + 1 retry, got %u + %u", copies, retries);
+    CHECK(pids[0] != pids[1] && pids[1] != pids[2] && pids[0] != pids[2], "copies share a PID: %u %u %u", pids[0],
+          pids[1], pids[2]);
+    CHECK(s.applied - applied == 3, "the lamp should take 3 copies and drop the retry, took %u", s.applied - applied);
+    CHECK(matches(&s.lamp, &t), "lamp doesn't show the new lights");
+}
+
+/* The lamp drops a repeat of its last frame, the remote's included: after
+ * hearing the remote, our next frame takes the PID after the remote's.
+ */
+static void test_pid_follows_the_remote(void)
+{
+    halo_link_t l;
+    halo_link_init(&l, &remote_cfg, 11);
+    sim_t s = {.deferred = true};
+    halo_lamp_t t = {.power = true, .front = true, .back = true, .brightness = 0xa0, .temperature = 40};
+    settle(&l, &s, &t, 10000);
+    for (uint8_t pid = 0; pid < 4; pid++) {
+        halo_esb_frame_t poll = {.address = LAMP, .pid = pid, .length = 2, .payload = {0xff, 0x00}};
+        CHECK(halo_link_heard(&l, &poll) == HALO_LINK_NONE, "the remote's wake-up changed state");
+        t.brightness = (uint8_t)(0xa1 + pid);
+        halo_link_set_target(&l, &t);
+        halo_link_tx_t tx;
+        CHECK(next_tx(&l, &tx) && tx.frame.pid == ((pid + 1u) & 3u), "after the remote's PID %u ours is %u", pid,
+              tx.frame.pid);
+        halo_link_result(&l, sim_receive(&s, &tx.frame));
+        unsigned frames = 0;
+        run(&l, &s, &frames);
+        now_ms += 10000;
+    }
+    CHECK(matches(&s.lamp, &t), "lamp left behind");
+}
+
+/* The same target again while its copies go out must not cut them short;
+ * the remote mid-way withdraws the rest.
+ */
+static void test_copies_and_targets(void)
+{
+    halo_link_t l;
+    halo_link_init(&l, &remote_cfg, 13);
+    sim_t s = {.deferred = true};
+    halo_lamp_t t = {.power = true, .front = true, .back = true, .brightness = 0xa0, .temperature = 40};
+    settle(&l, &s, &t, 100);
+
+    t.front = false;
+    halo_link_set_target(&l, &t);
+    halo_link_tx_t tx;
+    CHECK(next_tx(&l, &tx) && halo_link_result(&l, sim_receive(&s, &tx.frame)) == HALO_LINK_NONE,
+          "first copy reported done");
+    CHECK(halo_link_set_target(&l, &t) == HALO_LINK_NONE, "the same target again cut the copies short");
+    unsigned frames = 0;
+    CHECK(run(&l, &s, &frames) == HALO_LINK_DONE && frames == 2, "want 2 more copies, got %u", frames);
+    CHECK(matches(&s.lamp, &t), "lamp doesn't show the new lights");
+
+    t.front = true;
+    halo_link_set_target(&l, &t);
+    CHECK(next_tx(&l, &tx), "nothing sent");
+    halo_link_result(&l, sim_receive(&s, &tx.frame));
+    halo_esb_frame_t dial = {.address = LAMP, .pid = 1, .length = 2, .payload = {0xc5, 0x60}};
+    sim_remote(&s, dial.payload);
+    CHECK(halo_link_heard(&l, &dial) == HALO_LINK_CANCELLED, "the remote didn't cancel the copies");
+    CHECK(!next_tx(&l, &tx), "copies still going out after the remote took over");
+    CHECK(s.lamp.brightness == 0x60, "the remote's change was undone");
 }
 
 int main(void)
@@ -386,6 +638,12 @@ int main(void)
     test_unencodable_target();
     test_heard();
     test_remote_during_retry_gap();
-    test_soak();
+    test_lone_frame_not_shown();
+    test_remote_emission();
+    test_copies_survive_lost_acks();
+    test_pid_follows_the_remote();
+    test_copies_and_targets();
+    test_soak(&cfg, false, 1000, "one frame per state");
+    test_soak(&remote_cfg, true, 300, "like the remote, lamp as on the bench");
     return check_report("test_link");
 }

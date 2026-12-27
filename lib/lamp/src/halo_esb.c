@@ -92,7 +92,7 @@ bool halo_esb_decode(const uint8_t *bits, size_t count, halo_esb_frame_t *frame)
 
 bool halo_esb_is_ack(const halo_esb_frame_t *frame, uint32_t address, uint8_t pid)
 {
-    return frame->address == address && frame->pid == pid && frame->length == 0 && frame->no_ack;
+    return frame->address == address && frame->pid == pid && frame->no_ack;
 }
 
 bool halo_esb_is_command(const halo_esb_frame_t *frame)

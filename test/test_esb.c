@@ -130,6 +130,10 @@ static void test_ack_and_command(void)
     CHECK(!halo_esb_is_ack(&ack, LAMP, 1) && !halo_esb_is_ack(&ack, LAMP, 3), "wrong PID counted");
     CHECK(!halo_esb_is_ack(&ack, LAMP ^ 1u, 2), "wrong address counted");
     CHECK(!halo_esb_is_ack(&command, LAMP, 2), "a command counted as ACK");
+    const halo_esb_frame_t ack_data = {.address = LAMP, .pid = 2, .no_ack = true, .length = 2, .payload = {0xfa, 0xf8}};
+    CHECK(halo_esb_is_ack(&ack_data, LAMP, 2), "an ACK carrying the lamp's data missed");
+    CHECK(!halo_esb_is_ack(&ack_data, LAMP, 1), "an ACK with data for another PID counted");
+    CHECK(!halo_esb_is_command(&ack_data), "an ACK with data counted as command");
     halo_esb_frame_t f = ack;
     f.no_ack = false;
     CHECK(!halo_esb_is_ack(&f, LAMP, 2), "an empty frame without NO_ACK counted as ACK");
@@ -144,6 +148,9 @@ static void test_ack_and_command(void)
     uint8_t bits[HALO_ESB_MAX_BITS];
     size_t n = halo_esb_encode(&ack, bits);
     CHECK(halo_esb_decode(bits + 8, n - 8, &f) && halo_esb_is_ack(&f, LAMP, 2), "decoded ACK not an ACK");
+    n = halo_esb_encode(&ack_data, bits);
+    CHECK(halo_esb_decode(bits + 8, n - 8, &f) && halo_esb_is_ack(&f, LAMP, 2) && f.length == 2,
+          "decoded ACK with data not an ACK");
     n = halo_esb_encode(&command, bits);
     CHECK(halo_esb_decode(bits + 8, n - 8, &f) && halo_esb_is_command(&f), "decoded command not a command");
 }
