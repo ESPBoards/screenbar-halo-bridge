@@ -46,6 +46,11 @@
 #define COPY_GAP_MS  100u
 #define WAKE_LEAD_MS 4u
 #define WAKE_IDLE_MS 3000u
+/* Ask the lamp what it shows after boot and after a command it didn't answer
+ * (halo_link.h). If something is still unknown, ask again 30 s later, then
+ * less and less often.
+ */
+#define QUERY_RETRY_MS 30000u
 
 #define TASK_STACK    6144
 #define TASK_CORE     1
@@ -159,13 +164,15 @@ static void configure(const radio_config_t *c)
                               .wake_frames = WAKE_FRAMES,
                               .copy_gap_ms = COPY_GAP_MS,
                               .wake_lead_ms = WAKE_LEAD_MS,
-                              .wake_idle_ms = WAKE_IDLE_MS};
+                              .wake_idle_ms = WAKE_IDLE_MS,
+                              .query_retry_ms = QUERY_RETRY_MS};
     if (c->address != lamp_link.cfg.address) {
         halo_link_init(&lamp_link, &cfg, esp_random());
         has_tx = false;
         state_fn(HALO_LINK_NONE, &lamp_link.known);   /* a new lamp: what we knew was about the old one */
     } else {
         lamp_link.cfg = cfg;
+        halo_link_query(&lamp_link);   /* the C3 restarted: if we don't know the lamp, ask it */
     }
     atomic_store(&address, c->address);
     listen_on = c->listen || SNIFF;
@@ -254,7 +261,8 @@ static bool keep_listening(void *ctx)
         xQueueReceive(inbox, &c, 0);
         handle(&c);
     }
-    return listening() && !uxQueueMessagesWaiting(inbox) && !tx_due_now();
+    return listening() && !uxQueueMessagesWaiting(inbox) && !tx_due_now() &&
+           !(!has_tx && lamp_link.cfg.address && halo_link_query_due(&lamp_link, now_ms()));
 }
 
 static void fill(size_t first, uint32_t *o, size_t count, void *ctx)
@@ -272,17 +280,18 @@ static void transmit(void)
         phy_s3_reset_rx();   /* settle before a new command, as halo-esp32s3 does */
     }
     phy_s3_tx_result_t r = phy_s3_send(fill, &g, tx.gain);
-    bool acked = false;
+    const halo_detection_t *ack = NULL;
     if (r.captured) {
         size_t n = halo_fm_demod(phy_s3_capture(), PHY_S3_CAPTURE_SAMPLES, ack_hz, NFM);
         size_t k = halo_detect(ack_hz, n, found, COUNTOF(found));
-        acked = halo_detect_find_ack(found, k, lamp_link.cfg.address, tx.frame.pid) != NULL;
+        ack = halo_detect_find_ack(found, k, lamp_link.cfg.address, tx.frame.pid);
 #ifdef CONFIG_HALO_SNIFF
         sniff_capture(found, k, true);
     } else {
         sniff_capture(NULL, 0, false);
 #endif
     }
+    bool acked = ack != NULL;
     atomic_fetch_add_explicit(&counts.sent, 1, memory_order_relaxed);
     if (acked) {
         atomic_fetch_add_explicit(&counts.acked, 1, memory_order_relaxed);
@@ -291,7 +300,7 @@ static void transmit(void)
     sniff_tx(&tx, acked);
 #endif
     has_tx = false;
-    report_link(halo_link_result(&lamp_link, acked));
+    report_link(halo_link_acked(&lamp_link, acked ? &ack->frame : NULL));   /* its data may say what the lamp shows */
     if (!lamp_link.retrying) {
         phy_s3_reset_rx();   /* and after the last try */
     }
@@ -342,7 +351,11 @@ static void heard(const halo_heard_t *h, void *ctx)
 #endif
     const halo_esb_frame_t *f = &h->d.frame;
     if (!halo_esb_is_command(f)) {
-        return;   /* the lamp's ACKs carry no state */
+        /* The lamp's ACKs: when the remote asks, they say what the lamp shows. */
+        if (f->no_ack && f->address == atomic_load(&address) && !post(&(cmd_t){.kind = CMD_HEARD, .frame = *f})) {
+            atomic_fetch_add_explicit(&counts.lost, 1, memory_order_relaxed);
+        }
+        return;
     }
     if (f->address == atomic_load(&address) && !post(&(cmd_t){.kind = CMD_HEARD, .frame = *f})) {
         atomic_fetch_add_explicit(&counts.lost, 1, memory_order_relaxed);

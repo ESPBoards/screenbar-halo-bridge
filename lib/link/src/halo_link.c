@@ -16,9 +16,38 @@ void halo_link_init(halo_link_t *l, const halo_link_config_t *cfg, uint32_t seed
 {
     *l = (halo_link_t){.cfg = *cfg, .rng = seed ? seed : 0x9e3779b9u};
     l->current.frame.pid = (uint8_t)(next_random(l) & 3);
+    l->query_wanted = cfg->query_retry_ms != 0;   /* nothing is known yet */
+    l->query_wait_ms = cfg->query_retry_ms;
 }
 
 static const uint8_t WAKE_PAYLOAD[2] = {0xff, 0x00};
+/* The remote's questions, in its order (halo_link.h). */
+static const uint8_t QUERY[][2] = {{0xfe, 0x00}, {0xff, 0x00}, {0xfd, 0x00}, {0xff, 0x00}};
+#define QUERY_COUNT ((uint8_t)(sizeof QUERY / sizeof QUERY[0]))
+
+/* What the lamp puts in its ACKs: a kind, then a value. */
+#define ACK_LIGHTS      0xfau
+#define ACK_BRIGHTNESS  0xfbu
+#define ACK_TEMPERATURE 0xfcu
+/* ACK_LIGHTS' value. 0x60 was set in every one seen on the bench and the low
+ * bits never: anything else means something we don't understand.
+ */
+#define LIGHTS_POWER      0x80u
+#define LIGHTS_BACK       0x10u
+#define LIGHTS_FRONT      0x08u
+#define LIGHTS_FIXED_MASK 0x67u
+#define LIGHTS_FIXED      0x60u
+
+/* Anything but a wake-up or a question may change what the lamp shows. */
+static bool is_state(const uint8_t payload[2])
+{
+    return halo_payload_decode(payload).kind != HALO_PAYLOAD_WAKE;
+}
+
+static bool all_known(const halo_known_t *k)
+{
+    return k->lights_known && k->brightness_known && k->temperature_known;
+}
 
 /* Drops the copies and wake-ups still to come too. */
 static void drop_target(halo_link_t *l)
@@ -116,6 +145,13 @@ halo_link_event_t halo_link_set_target(halo_link_t *l, const halo_lamp_t *target
     }
     l->target = t;
     l->has_target = true;
+    /* A target says more than the answers would: stop asking. If something is
+     * still unknown once it's through, asking starts over.
+     */
+    if (l->query_left) {
+        l->query_left = 0;
+        l->wakes_left = 0;
+    }
     /* With a frame on the air the known state is about to change, so only
      * result() can say whether we're done.
      */
@@ -148,10 +184,103 @@ static uint16_t gap_left(const halo_link_t *l, uint32_t now_ms, unsigned gap)
     return l->sent_any && d > 0 ? (uint16_t)d : 0;
 }
 
+/* Hands out pl: the same frame again with its PID while current isn't through,
+ * else a new frame with the next PID, `gap` ms after the last one's first try.
+ */
+static void emit(halo_link_t *l, uint32_t now_ms, const uint8_t pl[2], unsigned gap, bool wake, bool query,
+                 halo_link_tx_t *tx)
+{
+    halo_link_tx_t *c = &l->current;
+    if (l->retrying && c->frame.payload[0] == pl[0] && c->frame.payload[1] == pl[1]) {
+        /* Same frame again: same PID, so if the lamp did get the last one and
+         * only its ACK was lost, the lamp drops this as a duplicate.
+         */
+        c->attempt++;
+        unsigned lo, hi;
+        halo_link_retry_window(&l->cfg, c->attempt, &lo, &hi);
+        c->delay_ms = (uint16_t)(lo + next_random(l) % (hi - lo + 1u));
+        c->gain = c->attempt >= 3 ? l->cfg.retry_gain : l->cfg.gain;
+    } else {
+        /* New content, or a copy: a new PID, or the lamp would drop it as a repeat. */
+        c->frame = (halo_esb_frame_t){.address = l->cfg.address, .pid = (uint8_t)((c->frame.pid + 1) & 3),
+                                      .length = 2, .payload = {pl[0], pl[1]}};
+        c->attempt = 1;
+        c->delay_ms = gap_left(l, now_ms, gap);
+        c->gain = l->cfg.gain;
+        l->retrying = true;
+        l->sending_wake = wake;
+        l->sending_query = query;
+        l->slot_ms = now_ms + c->delay_ms;
+    }
+    l->last_ms = now_ms + c->delay_ms;
+    l->sent_any = true;
+    l->awaiting_result = true;
+    *tx = *c;
+}
+
+static bool idle_for_wake(const halo_link_t *l, uint32_t now_ms)
+{
+    return !l->sent_any || (int32_t)(now_ms - l->last_ms) >= (int32_t)l->cfg.wake_idle_ms;
+}
+
+void halo_link_query(halo_link_t *l)
+{
+    if (l->cfg.query_retry_ms && !all_known(&l->known)) {
+        l->query_wanted = true;
+    }
+}
+
+bool halo_link_query_due(const halo_link_t *l, uint32_t now_ms)
+{
+    return l->query_wanted && !l->query_left && !l->has_target && !l->awaiting_result && !all_known(&l->known) &&
+           (!l->query_timed || (int32_t)(now_ms - l->query_at_ms) >= 0);
+}
+
+/* Known by now, however: nothing to ask, and the next time something goes unknown, ask at once. */
+static void query_settled(halo_link_t *l)
+{
+    l->query_wanted = false;
+    l->query_timed = false;
+    l->query_wait_ms = l->cfg.query_retry_ms;
+}
+
+/* The last question is through. */
+static void query_done(halo_link_t *l)
+{
+    if (all_known(&l->known)) {
+        query_settled(l);
+        return;
+    }
+    /* No answer, or one we don't understand: maybe the lamp is off at the wall. */
+    l->query_timed = true;
+    l->query_at_ms = l->last_ms + l->query_wait_ms;
+    l->query_wait_ms = l->query_wait_ms * 2u < HALO_LINK_QUERY_CAP_MS ? l->query_wait_ms * 2u : HALO_LINK_QUERY_CAP_MS;
+}
+
+static bool next_query(halo_link_t *l, uint32_t now_ms, halo_link_tx_t *tx)
+{
+    if (!l->query_left) {
+        if (l->query_wanted && all_known(&l->known)) {
+            query_settled(l);
+        }
+        if (!halo_link_query_due(l, now_ms)) {
+            return false;
+        }
+        l->query_left = QUERY_COUNT;
+        l->query_timed = false;
+        /* At least one wake-up: the answers are only current from the second frame without state. */
+        uint8_t w = idle_for_wake(l, now_ms) ? l->cfg.wake_frames : 0;
+        l->wakes_left = w ? w : 1;
+    }
+    bool wake = l->wakes_left > 0;
+    emit(l, now_ms, wake ? WAKE_PAYLOAD : QUERY[QUERY_COUNT - l->query_left], l->cfg.copy_gap_ms, wake, !wake, tx);
+    return true;
+}
+
 bool halo_link_next(halo_link_t *l, uint32_t now_ms, halo_link_tx_t *tx)
 {
     if (!l->has_target) {
-        return false;
+        return next_query(l, now_ms, tx);
     }
     halo_payload_t p;
     bool need = plan(l, &p);
@@ -172,7 +301,7 @@ bool halo_link_next(halo_link_t *l, uint32_t now_ms, halo_link_tx_t *tx)
         if (!need) {
             return false;
         }
-        bool idle = !l->sent_any || (int32_t)(now_ms - l->last_ms) >= (int32_t)l->cfg.wake_idle_ms;
+        bool idle = idle_for_wake(l, now_ms);
         l->burst[0] = payload[0];
         l->burst[1] = payload[1];
         l->retargeted = false;
@@ -181,33 +310,8 @@ bool halo_link_next(halo_link_t *l, uint32_t now_ms, halo_link_tx_t *tx)
         l->wakes_left = idle ? l->cfg.wake_frames : 0;
     }
     bool wake = l->wakes_left > 0;
-    const uint8_t *pl = wake ? WAKE_PAYLOAD : l->burst;
-    halo_link_tx_t *c = &l->current;
-    if (l->retrying && c->frame.payload[0] == pl[0] && c->frame.payload[1] == pl[1]) {
-        /* Same frame again: same PID, so if the lamp did get the last one and
-         * only its ACK was lost, the lamp drops this as a duplicate.
-         */
-        c->attempt++;
-        unsigned lo, hi;
-        halo_link_retry_window(&l->cfg, c->attempt, &lo, &hi);
-        c->delay_ms = (uint16_t)(lo + next_random(l) % (hi - lo + 1u));
-        c->gain = c->attempt >= 3 ? l->cfg.retry_gain : l->cfg.gain;
-    } else {
-        /* New content, or a copy: a new PID, or the lamp would drop it as a repeat. */
-        unsigned gap = l->sending_wake && !wake ? l->cfg.wake_lead_ms : l->cfg.copy_gap_ms;
-        c->frame = (halo_esb_frame_t){.address = l->cfg.address, .pid = (uint8_t)((c->frame.pid + 1) & 3),
-                                      .length = 2, .payload = {pl[0], pl[1]}};
-        c->attempt = 1;
-        c->delay_ms = gap_left(l, now_ms, gap);
-        c->gain = l->cfg.gain;
-        l->retrying = true;
-        l->sending_wake = wake;
-        l->slot_ms = now_ms + c->delay_ms;
-    }
-    l->last_ms = now_ms + c->delay_ms;
-    l->sent_any = true;
-    l->awaiting_result = true;
-    *tx = *c;
+    unsigned gap = l->sending_wake && !wake ? l->cfg.wake_lead_ms : l->cfg.copy_gap_ms;
+    emit(l, now_ms, wake ? WAKE_PAYLOAD : l->burst, gap, wake, false, tx);
     return true;
 }
 
@@ -216,12 +320,19 @@ bool halo_link_pending(const halo_link_t *l)
     return l->awaiting_result;
 }
 
-halo_link_event_t halo_link_result(halo_link_t *l, bool acked)
+static halo_link_event_t outcome(halo_link_t *l, bool acked)
 {
-    if (!l->awaiting_result) {
+    l->awaiting_result = false;
+    if (l->sending_query) {
+        /* A question carries no state either. */
+        if (acked || l->current.attempt >= l->cfg.max_attempts) {
+            l->retrying = false;
+            if (l->query_left && !--l->query_left) {
+                query_done(l);
+            }
+        }
         return HALO_LINK_NONE;
     }
-    l->awaiting_result = false;
     if (l->sending_wake) {
         /* A wake-up carries no state: once through, or out of tries, on to the copies. */
         if (acked || l->current.attempt >= l->cfg.max_attempts) {
@@ -251,6 +362,7 @@ halo_link_event_t halo_link_result(halo_link_t *l, bool acked)
         forget(&l->known, &sent);
         if (l->current.attempt >= l->cfg.max_attempts) {
             drop_target(l);
+            halo_link_query(l);   /* then ask the lamp what it shows */
             return HALO_LINK_FAILED;
         }
     }
@@ -272,6 +384,86 @@ static bool same_known(const halo_known_t *a, const halo_known_t *b)
            a->lamp.front == b->lamp.front && a->lamp.back == b->lamp.back &&
            (!a->brightness_known || a->lamp.brightness == b->lamp.brightness) &&
            (!a->temperature_known || a->lamp.temperature == b->lamp.temperature);
+}
+
+/* What an ACK's data says the lamp shows. True if that changed the known state. */
+static bool learn_ack(halo_known_t *k, const uint8_t data[2])
+{
+    halo_known_t before = *k;
+    uint8_t v = data[1];
+    switch (data[0]) {
+    case ACK_LIGHTS:
+        if ((v & LIGHTS_FIXED_MASK) != LIGHTS_FIXED || !(v & (LIGHTS_FRONT | LIGHTS_BACK))) {
+            return false;
+        }
+        k->lamp.power = v & LIGHTS_POWER;
+        k->lamp.front = v & LIGHTS_FRONT;
+        k->lamp.back = v & LIGHTS_BACK;
+        k->lights_known = true;
+        break;
+    case ACK_BRIGHTNESS:
+        if (v < HALO_BRIGHTNESS_MIN || v > HALO_BRIGHTNESS_MAX) {
+            return false;
+        }
+        k->lamp.brightness = v;
+        k->brightness_known = true;
+        break;
+    case ACK_TEMPERATURE:
+        if (v > HALO_TEMPERATURE_WARM) {
+            return false;
+        }
+        k->lamp.temperature = v;
+        k->temperature_known = true;
+        break;
+    default:
+        return false;
+    }
+    return !same_known(&before, k);
+}
+
+/* A frame the lamp got without state: whether its ACK's data is current. */
+static bool calm_step(halo_link_t *l)
+{
+    bool current = l->calm > 0;
+    if (l->calm < UINT8_MAX) {
+        l->calm++;
+    }
+    return current;
+}
+
+halo_link_event_t halo_link_acked(halo_link_t *l, const halo_esb_frame_t *ack)
+{
+    if (!l->awaiting_result) {
+        return HALO_LINK_NONE;
+    }
+    l->heard_any = l->heard_open = false;   /* the lamp's last frame is ours now */
+    bool learned = false;
+    if (is_state(l->current.frame.payload)) {
+        l->calm = 0;   /* the lamp may have got it, ACK or not */
+    } else if (ack) {
+        /* While a target goes out, its frames say what the lamp will show. */
+        learned = calm_step(l) && !l->has_target && ack->length == 2 && learn_ack(&l->known, ack->payload);
+    }
+    halo_link_event_t e = outcome(l, ack != NULL);
+    return e == HALO_LINK_NONE && learned ? HALO_LINK_LEARNED : e;
+}
+
+halo_link_event_t halo_link_result(halo_link_t *l, bool acked)
+{
+    return halo_link_acked(l, acked ? &(halo_esb_frame_t){.length = 0} : NULL);
+}
+
+/* The lamp's ACK to the remote's last frame: its answer, if the remote asked. */
+static halo_link_event_t heard_ack(halo_link_t *l, const halo_esb_frame_t *ack)
+{
+    if (!l->heard_open || (ack->pid & 3) != l->heard_pid) {
+        return HALO_LINK_NONE;
+    }
+    l->heard_open = false;
+    if (l->heard_state || !calm_step(l) || l->has_target || ack->length != 2 || !learn_ack(&l->known, ack->payload)) {
+        return HALO_LINK_NONE;
+    }
+    return HALO_LINK_LEARNED;
 }
 
 static halo_link_event_t heard_state(halo_link_t *l, const halo_esb_frame_t *frame)
@@ -314,8 +506,29 @@ static halo_link_event_t heard_state(halo_link_t *l, const halo_esb_frame_t *fra
 
 halo_link_event_t halo_link_heard(halo_link_t *l, const halo_esb_frame_t *frame)
 {
-    if (frame->address != l->cfg.address || !halo_esb_is_command(frame)) {
+    if (frame->address != l->cfg.address) {
         return HALO_LINK_NONE;
+    }
+    if (frame->no_ack) {
+        return heard_ack(l, frame);
+    }
+    if (!halo_esb_is_command(frame)) {
+        return HALO_LINK_NONE;
+    }
+    /* A repeat (same PID and payload) is dropped by the lamp: it changes nothing,
+     * and its ACK, if the first one's wasn't heard, stands for the first's.
+     */
+    uint8_t pid = frame->pid & 3;
+    if (!l->heard_any || pid != l->heard_pid || frame->payload[0] != l->heard_payload[0] ||
+        frame->payload[1] != l->heard_payload[1]) {
+        l->heard_any = l->heard_open = true;
+        l->heard_pid = pid;
+        l->heard_payload[0] = frame->payload[0];
+        l->heard_payload[1] = frame->payload[1];
+        l->heard_state = is_state(frame->payload);
+        if (l->heard_state) {
+            l->calm = 0;
+        }
     }
     halo_link_event_t e = heard_state(l, frame);
     /* The lamp drops a frame with the same PID and payload as the last one it
