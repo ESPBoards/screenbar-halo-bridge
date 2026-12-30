@@ -105,6 +105,7 @@ void bridge_state(halo_link_event_t event, const halo_known_t *known)
         [HALO_LINK_FAILED] = HALO_WIRE_EVENT_FAILED,
         [HALO_LINK_REMOTE] = HALO_WIRE_EVENT_REMOTE,
         [HALO_LINK_CANCELLED] = HALO_WIRE_EVENT_CANCELLED,
+        [HALO_LINK_LEARNED] = HALO_WIRE_EVENT_SYNC,   /* the lamp said what it shows: the C3 needs no new event */
     };
     halo_wire_msg_t m;
     halo_wire_put_state(&m, &(halo_wire_state_t){.event = map[event], .known = *known});

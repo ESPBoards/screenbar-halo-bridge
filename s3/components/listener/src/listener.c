@@ -186,6 +186,12 @@ void listener_reset_peaks(void)
     atomic_store_explicit(&reset_worker_peaks, true, memory_order_relaxed);
 }
 
+int64_t listener_block_us(uint32_t block)
+{
+    uint32_t ago = atomic_load(&blocks.written) - block;
+    return esp_timer_get_time() - (int64_t)(ago / 2u);
+}
+
 void listener_events(uint32_t from, uint32_t to, unsigned *seams, unsigned *regains, unsigned *restarts)
 {
     *seams = *regains = *restarts = 0;

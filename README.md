@@ -148,7 +148,7 @@ All under `halo_bridge:` in the C3's YAML:
 | `address` | | Lamp address to start with, in hex (`0x1A2B3C4D`). A paired address overrides it. |
 | `listen` | `true` | `false` saves about 0.2 W, but Home Assistant then misses changes made with the remote. |
 | `gain`, `retry_gain` | `4`, `6` | Transmit power, 0-10, for the first tries and for retries. Raise them if the lamp is far from the bridge. |
-| `max_attempts` | `5` | Tries per command, 1-10, before "lamp didn't answer". |
+| `max_attempts` | `5` | Tries per frame, 1-10. A command sends 3 copies of the state, after 2 wake-ups if nothing went out for 3 s; a copy still unanswered after this many tries gives "lamp didn't answer". |
 | `reset_pin` | | A C3 GPIO wired to the S3's EN pin, on boards that have one. |
 | `status`, `online`, `pair` | | The Radio status, Radio online and Pair remote entities; leave one out to drop it. |
 
@@ -159,9 +159,11 @@ Each light (`platform: halo_bridge` under `light:`) takes `zone: front` or
 
 - **The remote only picks up Home Assistant's changes after it sleeps and
   wakes.** Until then its dial continues from the old value.
-- **After both boards restart** (a power cut, say), Home Assistant shows the
-  lights off even if the lamp is still lit: the bridge keeps nothing about the
-  lamp across a restart. The next command or a turn of the remote fixes it.
+- **After both boards restart** (a power cut, say), the bridge keeps nothing
+  about the lamp, so it asks the lamp what it shows, the way the remote does
+  after a press. If the lamp doesn't answer (it's unplugged, say), the bridge
+  asks again 30 s later, then twice as long each time, up to 10 minutes. The
+  next command or a turn of the remote also fixes it.
 - One lamp per bridge. Lamps paired to the same remote count as one: the
   bridge switches them all together.
 - Some cheap C3 boards can't join Wi-Fi at full power; the example config
@@ -194,7 +196,7 @@ Each light (`platform: halo_bridge` under `light:`) takes `zone: front` or
 |---|---|
 | `lib/lamp` | The lamp's air frames (ESB codec), payload bits, lamp state types |
 | `lib/modem` | GFSK modulator, FM demodulator, frame detector, listener pipeline |
-| `lib/link` | Lamp link layer: target vs known state, PID, retries |
+| `lib/link` | Lamp link layer: target vs known state, PID, retries, copies and wake-ups, asking the lamp |
 | `lib/wire` | The C3 ↔ S3 serial protocol (COBS + CRC), shared with the C3 |
 
 **`s3/`**: the ESP-IDF project for the S3.
@@ -204,7 +206,7 @@ Each light (`platform: halo_bridge` under `light:`) takes `zone: front` or
 | `s3/main` | Startup: wires the radio to the C3 link |
 | `s3/components/phy_s3` | The radio hack: upstream-derived and frozen (`phy_s3.c`), plus our ring capture |
 | `s3/components/listener` | Gap-free ring capture on core 1, decoding on core 0 |
-| `s3/components/radio` | The radio task: link layer, sending, listening in between, deaf check |
+| `s3/components/radio` | The radio task: link layer, sending, listening in between, deaf check, optional sniffer (`sniff.c`) |
 | `s3/components/bridge` | The serial link to the C3, heartbeat |
 
 **Everything else**
@@ -222,6 +224,16 @@ Each light (`platform: halo_bridge` under `light:`) takes `zone: front` or
 make test          # host tests, and checks the C3's copies of lib/ files
 make sync          # after changing lib/lamp or lib/wire: refresh those copies
 make replay        # build the capture replay tool
+```
+
+A sniffer build (`CONFIG_HALO_SNIFF`, in `s3/sdkconfig.sniff`) makes the S3
+listen from boot, without waiting for the C3, and print one line per frame on
+its USB console: `SNIFF RX` for a frame heard, `SNIFF TX` for a frame sent,
+`SNIFF CAP` for the frames in the capture right after a send, where the ACK
+should be, and `SNIFF LOST` for dropped lines.
+
+```sh
+(cd s3 && idf.py -B build-sniff -D SDKCONFIG=build-sniff/sdkconfig -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.sniff" build flash)
 ```
 
 The dev tools (a stand-in for the C3, the S3 bring-up bench and the capture
